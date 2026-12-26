@@ -43,7 +43,87 @@ def combine(d, count):
     return ends
 
 
-def render(photo, audio, script, target):
+import sys
+
+MODEL = ROOT / 'runtime' / 'SadTalker'
+PYTHON = ROOT / 'runtime' / 'env' / 'Scripts' / 'python.exe'
+REV = 'ede53c597821f74383b1e5d4d217b1a18d36197d'
+
+
+def install():
+    import struct
+    if sys.version_info[:2] != (3,10) or struct.calcsize('P') != 8:
+        raise RuntimeError('需要 64 位 Python 3.10')
+    for name in ['git','ffmpeg','ffprobe','curl.exe']:
+        if not shutil.which(name):
+            raise RuntimeError('缺少 '+name)
+    def call(*args, cwd=ROOT):
+        subprocess.run(args, cwd=cwd, check=True)
+    MODEL.parent.mkdir(exist_ok=True)
+    if not MODEL.exists():
+        call('git','clone','--no-checkout','https://github.com/OpenTalker/SadTalker.git',MODEL)
+    call('git','checkout','--detach',REV,cwd=MODEL)
+    call(sys.executable,'-m','venv',PYTHON.parent.parent)
+    pip = [PYTHON,'-m','pip','install','--no-cache-dir']
+    call(*pip,'pip==24.3.1','setuptools==75.6.0','wheel==0.45.1')
+    call(*pip,'torch==2.5.1','torchvision==0.20.1','torchaudio==2.5.1',
+         '--index-url','https://download.pytorch.org/whl/cu121')
+    req = MODEL.parent/'local.txt'
+    lines=(MODEL/'requirements.txt').read_text(encoding='utf8').splitlines()
+    req.write_text('\n'.join(x for x in lines if not x.startswith('gradio'))+'\n',encoding='utf8')
+    call(*pip,'numpy==1.23.4','opencv-python==4.10.0.84','numba==0.58.1',
+         'scikit-learn==1.2.2','Pillow==9.5.0','matplotlib==3.7.5','torch==2.5.1','torchvision==0.20.1','-r',req)
+    call(PYTHON,'inference.py','--help',cwd=MODEL)
+    base='https://github.com/'
+    release='OpenTalker/SadTalker/releases/download/v0.0.2-rc/'
+    files=[release+f'SadTalker_V0.0.2_{size}.safetensors' for size in (256,512)]
+    files += [release+'mapping_'+v+'-model.pth.tar' for v in ('00109','00229')]
+    files += ['xinntao/facexlib/releases/download/v0.1.0/'+n+'.pth'
+              for n in ('alignment_WFLW_4HG','detection_Resnet50_Final')]
+    for url in files:
+        dest=MODEL/('checkpoints' if url.startswith(release) else 'gfpgan/weights')/url.split('/')[-1]
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        if not dest.exists():
+            tmp=dest.with_suffix('.part')
+            call('curl.exe','-fL','--retry','3',base+url,'-o',tmp)
+            if tmp.stat().st_size<100000:
+                raise RuntimeError('下载不完整 '+url)
+            tmp.replace(dest)
+    call(PYTHON,'-c','import torch; print("CUDA available:",torch.cuda.is_available())')
+    print('Setup complete. Open Start.bat')
+
+
+def animate(d,photo,audio,mode,notify):
+    if not PYTHON.exists():
+        raise RuntimeError('请先运行 Install-B.bat 安装动态模型')
+    run('ffmpeg','-v','error','-i',photo,'-vf',"scale='min(1024,iw)':-2",'-frames:v','1','face.png',cwd=d)
+    run('ffmpeg','-v','error','-i',audio,'-vn','-ar','16000','-ac','1','speech.wav',cwd=d)
+    with wave.open(str(d/'speech.wav')) as src:
+        total=src.getnframes()
+        count=max(1,round(total/(16000*10)))
+        names=[]
+        for i in range(count):
+            notify(f'正在生成人脸  {i+1} / {count}')
+            end=round(total*(i+1)/count)
+            with wave.open(str(d/'part.wav'),'wb') as wav:
+                wav.setparams(src.getparams())
+                wav.writeframes(src.readframes(end-src.tell()))
+            name=f'face{i}.mp4'
+            cmd=[PYTHON,'inference.py','--source_image',d/'face.png','--driven_audio',d/'part.wav',
+                 '--result_dir',d,'--result_name',name,'--size',mode[:3],'--batch_size','1',
+                 '--preprocess','crop','--expression_scale','1.05']
+            if 'CPU' in mode:
+                cmd.append('--cpu')
+            try:
+                run(*cmd,cwd=MODEL)
+            except RuntimeError as err:
+                raise RuntimeError('动态生成失败。请用清晰正脸，显存不足时改用 256 或 CPU。\n'+str(err)) from err
+            names.append(f'file {name}\nduration {(end-round(total*i/count))/16000:.6f}\n')
+    (d/'list.txt').write_text(''.join(names),encoding='ascii')
+    return ['-f','concat','-safe','1','-i','list.txt']
+
+
+def render(photo, audio, script, target, mode="静态", notify=print):
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         d = Path(tmp)
         pages = captions(script)
@@ -87,7 +167,11 @@ $s.Dispose()
                     f.write(f'{i}\n{stamp(start)} --> {stamp(end)}\n{safe}\n\n')
                     start = end
             filters += ",subtitles=text.srt:force_style='FontName=Microsoft YaHei,FontSize=8,MarginV=12,Outline=1'"
-        run('ffmpeg','-v','error','-loop','1','-framerate','15','-i',photo,'-i',audio,
+        video=['-loop','1','-framerate','15','-i',photo]
+        if mode!='静态':
+            video=animate(d,photo,audio,mode,notify)
+            filters='fps=25,tpad=stop_mode=clone:stop_duration=2,'+filters
+        run('ffmpeg','-v','error',*video,'-i',audio,
             '-map','0:v:0','-map','1:a:0','-vf',filters,'-c:v','libx264','-threads','2',
             '-preset','veryfast','-pix_fmt','yuv420p','-c:a','aac','-shortest','-movflags','+faststart','clip.mp4',cwd=d)
         (d/'clip.mp4').rename(target)
@@ -95,8 +179,8 @@ $s.Dispose()
 
 def main():
     w=tk.Tk()
-    w.title('照片口播工作室  ·  本地轻量版')
-    w.geometry('620x580')
+    w.title('照片口播工作室  ·  B · 动态人像')
+    w.geometry('620x630')
     files=['','']
     events=queue.Queue()
     def choose(i):
@@ -109,13 +193,15 @@ def main():
     for i in range(2):
         tk.Button(w,textvariable=labels[i],command=lambda i=i:choose(i),width=45).pack(pady=3)
     tk.Button(w,text='清除录音，使用 Windows 配音',command=lambda:(files.__setitem__(1,''),labels[1].set('可选本人录音'))).pack()
+    mode=tk.StringVar(value='256 低显存')
+    tk.OptionMenu(w,mode,'512 高清','256 低显存','256 CPU','静态').pack()
     batch=tk.BooleanVar()
     tk.Checkbutton(w,text='批量模式（每个非空行生成一个视频，仅限系统配音）',variable=batch).pack()
     tk.Label(w,text='默认整篇合成一个视频，可换行。使用本人录音时，字幕可留空。').pack(pady=10)
     box=tk.Text(w,height=9,width=55,font=('Microsoft YaHei',11))
     box.pack()
-    status=tk.StringVar(value='静态照片 · 录音字幕按字数估时 · 素材保存在本机')
-    def worker(photo,audio,rows):
+    status=tk.StringVar(value='动态模式请先安装 · 录音字幕按字数估时 · 素材保存在本机')
+    def worker(photo,audio,rows,quality):
         try:
             OUT.mkdir(exist_ok=True)
             folder=Path(tempfile.mkdtemp(prefix='batch-',dir=OUT))
@@ -123,7 +209,7 @@ def main():
                 if shutil.disk_usage(folder).free < 1024**3:
                     raise RuntimeError('磁盘空间不足 1 GB，已暂停')
                 events.put(('progress',f'生成中 {i} / {len(rows)}'))
-                render(photo,audio,row,folder/f'{i:03}.mp4')
+                render(photo,audio,row,folder/f'{i:03}.mp4',quality,lambda msg: events.put(('progress',msg)))
             events.put(('done',folder))
         except Exception as e:
             events.put(('error',str(e)))
@@ -135,7 +221,7 @@ def main():
         if not files[0] or (not files[1] and not rows) or (files[1] and len(rows)>1):
             return messagebox.showinfo('请检查','请选择照片并按上方说明填写文案。')
         btn.config(state='disabled')
-        threading.Thread(target=worker,args=(*files,rows or [''])).start()
+        threading.Thread(target=worker,args=(*files,rows or [''],mode.get())).start()
     def poll():
         while not events.empty():
             kind,val=events.get()
@@ -148,7 +234,7 @@ def main():
                 os.startfile(val)
             else:
                 status.set('生成中断，可修改后重试')
-                messagebox.showerror('生成失败','如果缺少系统语音，请改用本人录音。\n'+val)
+                messagebox.showerror('生成失败','请检查以下错误信息。\n'+val)
         w.after(200,poll)
     btn=tk.Button(w,text='生成视频',command=start,bg='#146553',fg='white',width=24)
     btn.pack(pady=12)
@@ -158,4 +244,4 @@ def main():
 
 
 if __name__=='__main__':
-    main()
+    install() if '--install' in sys.argv else main()
