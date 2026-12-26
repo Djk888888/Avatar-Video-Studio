@@ -70,6 +70,7 @@ def install():
          '--index-url','https://download.pytorch.org/whl/cu121')
     req = MODEL.parent/'local.txt'
     lines=(MODEL/'requirements.txt').read_text(encoding='utf8').splitlines()
+    lines=['joblib==1.3.2' if x.strip()=='joblib==1.1.0' else x for x in lines]
     req.write_text('\n'.join(x for x in lines if not x.startswith('gradio'))+'\n',encoding='utf8')
     call(*pip,'numpy==1.23.4','opencv-python==4.10.0.84','numba==0.58.1',
          'scikit-learn==1.2.2','Pillow==9.5.0','matplotlib==3.7.5','torch==2.5.1','torchvision==0.20.1','-r',req)
